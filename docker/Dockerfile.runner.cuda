@@ -48,6 +48,60 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
           /opt/llama.cpp/convert_hf_to_gguf.py /opt/llama.cpp/convert_lora_to_gguf.py /out/ \
     && (cp -r /opt/llama.cpp/conversion /out/ 2>/dev/null || true)
 
+# ---- llama-server and whisper-server, for native serving ------------------
+#
+# What the Home Assistant apps (github.com/mKenfenheuer/homeassistant-llm)
+# run, at the versions they pin, so a deployment here answers as fast as the
+# app and with the same features: llama.cpp b12063 for the conversation
+# model and for speech synthesis (`/tts`, LFM3-Omni, Qwen3-TTS), whisper.cpp
+# v1.9.5 for recognition. See runner/native.py.
+#
+# Built here rather than copied from ggml-org's images: theirs are Ubuntu
+# 24.04 and this image is 22.04, whose C library is too old for their
+# binaries. The flags are theirs (.devops/cuda.Dockerfile) -- every CPU level
+# as a loadable backend, CUDA beside it, and llama.cpp's own choice of GPU
+# architectures as the stage above builds them.
+#
+# Each in a directory of its own with its own ggml, found through $ORIGIN:
+# the two projects pin different ggml versions, and /opt/llama.cpp is the
+# converter's llama.cpp, pinned separately for the GGUF export.
+FROM ${CUDA_DEVEL_IMAGE} AS native
+ARG LLAMA_NATIVE_TAG=b12063
+ARG WHISPER_TAG=v1.9.5
+# The same CUDA_ARCHS as the stage above, so one card's build stays fast
+# (docker compose passes it from .env). The default adds Pascal (61): the
+# Home Assistant stack is made to fit a 6 GB GTX 1060.
+ARG CUDA_ARCHS="61;80;86;89;90;120"
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git ca-certificates build-essential gcc-12 g++-12 python3-pip \
+    && pip3 install --no-cache-dir "cmake>=3.28,<4" \
+    && rm -rf /var/lib/apt/lists/*
+ENV CC=gcc-12 CXX=g++-12 CUDAHOSTCXX=g++-12
+RUN git clone --depth 1 --branch ${LLAMA_NATIVE_TAG} https://github.com/ggml-org/llama.cpp /src/llama.cpp \
+    && cmake -S /src/llama.cpp -B /build/llama -DCMAKE_BUILD_TYPE=Release \
+         -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF \
+         -DLLAMA_USE_PREBUILT_UI=OFF -DBUILD_SHARED_LIBS=ON "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
+         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON "-DCMAKE_INSTALL_RPATH=\$ORIGIN" \
+         -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
+    && cmake --build /build/llama -j "$(nproc)" --target llama-server \
+    && mkdir -p /opt/llama-native \
+    && cp /build/llama/bin/llama-server /opt/llama-native/ \
+    && find /build/llama -name "*.so*" -exec cp -P {} /opt/llama-native/ \; \
+    && rm -rf /build/llama /src/llama.cpp
+RUN git clone --depth 1 --branch ${WHISPER_TAG} https://github.com/ggml-org/whisper.cpp /src/whisper.cpp \
+    && cmake -S /src/whisper.cpp -B /build/whisper -DCMAKE_BUILD_TYPE=Release \
+         -DGGML_NATIVE=OFF -DGGML_CUDA=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+         -DWHISPER_SDL2=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON \
+         -DBUILD_SHARED_LIBS=ON "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
+         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON "-DCMAKE_INSTALL_RPATH=\$ORIGIN" \
+         -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined \
+    && cmake --build /build/whisper -j "$(nproc)" --target whisper-server \
+    && mkdir -p /opt/whisper.cpp \
+    && cp /build/whisper/bin/whisper-server /opt/whisper.cpp/ \
+    && find /build/whisper -name "*.so*" -exec cp -P {} /opt/whisper.cpp/ \; \
+    && rm -rf /build/whisper /src/whisper.cpp
+
 FROM ${CUDA_IMAGE}
 
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu128
@@ -103,6 +157,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
          -r /opt/llama.cpp/requirements/requirements-convert_hf_to_gguf.txt \
     && /opt/llama.cpp/llama-quantize --help >/dev/null 2>&1; \
     test -x /opt/llama.cpp/llama-imatrix
+
+# The servers native serving runs (the `native` stage). libgomp, which they
+# link as well, came with the llama.cpp layer above.
+COPY --from=native /opt/llama-native /opt/llama-native
+COPY --from=native /opt/whisper.cpp /opt/whisper.cpp
+ENV CUDA_CACHE_PATH=/data/cuda-cache \
+    CUDA_CACHE_MAXSIZE=2147483648
 
 COPY runner /app/runner
 COPY common /app/common

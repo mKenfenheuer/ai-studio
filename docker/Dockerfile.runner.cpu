@@ -148,6 +148,43 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get purge -y git build-essential cmake \
     && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 
+# The servers native serving runs (runner/native.py): llama-server at the
+# version the Home Assistant apps pin -- newer than the converter's above,
+# which predates the text-to-speech endpoint -- and whisper-server. Built the
+# same way as the converter's server, every x86 level as a loadable backend,
+# because the box this runs on may be an old Celeron as easily as a Ryzen.
+# Each in its own directory with its own ggml.
+ARG LLAMA_NATIVE_TAG=b12063
+ARG WHISPER_TAG=v1.9.5
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git build-essential cmake \
+    && git clone --depth 1 --branch ${LLAMA_NATIVE_TAG} \
+         https://github.com/ggml-org/llama.cpp /src/llama.cpp \
+    && cmake -S /src/llama.cpp -B /build/llama -DCMAKE_BUILD_TYPE=Release \
+         -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+         -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF \
+         -DLLAMA_USE_PREBUILT_UI=OFF -DBUILD_SHARED_LIBS=ON \
+         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON "-DCMAKE_INSTALL_RPATH=\$ORIGIN" \
+    && cmake --build /build/llama -j "$(nproc)" --target llama-server \
+    && mkdir -p /opt/llama-native \
+    && cp /build/llama/bin/llama-server /opt/llama-native/ \
+    && find /build/llama -name "*.so*" -exec cp -P {} /opt/llama-native/ \; \
+    && /opt/llama-native/llama-server --version \
+    && git clone --depth 1 --branch ${WHISPER_TAG} \
+         https://github.com/ggml-org/whisper.cpp /src/whisper.cpp \
+    && cmake -S /src/whisper.cpp -B /build/whisper -DCMAKE_BUILD_TYPE=Release \
+         -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON \
+         -DWHISPER_SDL2=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON \
+         -DBUILD_SHARED_LIBS=ON \
+         -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON "-DCMAKE_INSTALL_RPATH=\$ORIGIN" \
+    && cmake --build /build/whisper -j "$(nproc)" --target whisper-server \
+    && mkdir -p /opt/whisper.cpp \
+    && cp /build/whisper/bin/whisper-server /opt/whisper.cpp/ \
+    && find /build/whisper -name "*.so*" -exec cp -P {} /opt/whisper.cpp/ \; \
+    && rm -rf /build /src \
+    && apt-get purge -y git build-essential cmake \
+    && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+
 COPY runner /app/runner
 COPY common /app/common
 COPY pyproject.toml /app/

@@ -426,6 +426,15 @@ export const api = {
     req(`/api/ops/deployments/${encodeURIComponent(id)}`, { method: "DELETE" }),
   retryDeployment: (id) =>
     req(`/api/ops/deployments/${encodeURIComponent(id)}/retry`, { method: "POST" }),
+  // llama-server and whisper-server held as they are, each at an address of
+  // its own (the Home Assistant voice stack). See controller/native.py.
+  nativeCatalogue: () => req("/api/ops/native/catalogue"),
+  deployNative: (body) =>
+    req("/api/ops/native", { method: "POST", body: JSON.stringify(body) }),
+  rotateNativeToken: (id) =>
+    req(`/api/ops/deployments/${encodeURIComponent(id)}/token`, { method: "POST" }),
+  checkNativeUpdate: (id) =>
+    req(`/api/ops/deployments/${encodeURIComponent(id)}/check-update`, { method: "POST" }),
   setRunnerRole: (id, body) =>
     req(`/api/ops/runners/${encodeURIComponent(id)}/role`,
         { method: "PUT", body: JSON.stringify(body) }),

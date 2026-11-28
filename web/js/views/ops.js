@@ -25,7 +25,7 @@ import { api, events } from "../api.js";
 import { session } from "../app.js";
 import { html, raw, esc, $, on, toast, fmtAgo, fmtNum, fmtDuration, modal } from "../util.js";
 import { ribbon, rb, group, rbSelect, wireRibbon, tabState } from "../ribbon.js";
-import { pageHead, emptyState, confirmDestructive } from "../components.js";
+import { pageHead, emptyState, confirmDestructive, copyButton } from "../components.js";
 import { canServe, servingNote } from "../machines.js";
 
 const TABS = [
@@ -104,11 +104,39 @@ export async function opsView(mount) {
       draw();
     });
     on(mount, "click", "#deployNew", () => deployDialog());
+    on(mount, "click", "#deployNative", () => nativeDialog());
+    on(mount, "click", "[data-native-token]", async (_e, t) => {
+      const dep = deployments.find((d) => d.id === t.dataset.nativeToken);
+      if (!await confirmDestructive({
+        title: `Give ${dep?.job_name || "this server"} a new address?`,
+        consequences: [
+          "The old address stops working at once.",
+          "Everything pointed at it — the Home Assistant integration, for one — has to be given the new one.",
+        ],
+        confirmLabel: "New address" })) return;
+      try {
+        await api.rotateNativeToken(dep.id);
+        await load(); draw();
+        toast("New address made. Update the clients that use it.", "ok");
+      } catch (e) { toast(e.message, "err"); }
+    });
+    on(mount, "click", "[data-native-update]", async (_e, t) => {
+      t.disabled = true;
+      try {
+        const r = await api.checkNativeUpdate(t.dataset.nativeUpdate);
+        toast(r.updated ? "A newer model is on its way to the machine."
+                        : "This is the current model.", "ok");
+        await load(); draw();
+      } catch (e) { toast(e.message, "err"); t.disabled = false; }
+    });
     on(mount, "click", "[data-undeploy]", async (_e, t) => {
       const dep = deployments.find((d) => d.id === t.dataset.undeploy);
       if (!await confirmDestructive({
         title: `Stop holding ${dep?.job_name || "this model"} on ${dep?.runner_name || "that machine"}?`,
-        consequences: [
+        consequences: dep?.native ? [
+          "The server stops and its memory comes back straight away.",
+          "Its address answers \"not available\" until it is deployed again; the downloaded files stay on the machine, so that takes seconds.",
+        ] : [
           "The memory comes back straight away.",
           (dep?.aliases || []).length
             ? `Anything pointed at ${dep.aliases.map((a) => `"${a}"`).join(", ")} keeps working — the first message after this just pays the load again.`
@@ -210,6 +238,188 @@ export async function opsView(mount) {
     });
   }
 
+  // ---- native servers (the Home Assistant voice stack) ---------------------
+  function nativeDialog() {
+    const usable = runners.filter((r) => r.role !== "training" && nativeCaps(r));
+    const dlg = modal({
+      title: "Serve the Home Assistant voice stack",
+      width: 660,
+      body: html`
+        <p class="muted tiny">The same servers the HA LLM apps run — llama.cpp
+          for the conversation and for speech, whisper.cpp for recognition — at
+          the same versions and with the same settings, held on one machine.
+          Each gets an address of its own; give it to the HA LLM Agent
+          integration in place of the app's.</p>
+        <div class="field">
+          <label for="nvRunner">On</label>
+          <select id="nvRunner">${raw(usable.length
+            ? usable.map((r) => html`<option value="${r.id}">${r.name}${nativeNote(r)}${
+                r.connected ? "" : " · offline"}</option>`).join("")
+            : `<option value="">No machine here has llama-server or whisper-server</option>`)}</select>
+          <div class="hint">Needs a runner image from this version on. All three
+            fit a 6 GB card such as a GTX 1060; reserve the machine for serving
+            on the Machines tab so no training run stops them.</div>
+        </div>
+
+        <fieldset class="card" style="padding:10px 14px;margin:10px 0">
+          <label class="choice"><input type="checkbox" id="nvLlm" checked>
+            <span><strong>Conversation</strong>
+              <span class="muted tiny" id="nvLlmVram"></span></span></label>
+          <div class="field">
+            <label for="nvSource">Model</label>
+            <select id="nvSource"><option value="ha-llm">Home Assistant model from Hugging Face (follows new releases)</option></select>
+          </div>
+          <div class="row" style="gap:10px;flex-wrap:wrap">
+            <div class="field" id="nvLangField"><label for="nvLang">Language</label>
+              <select id="nvLang"></select></div>
+            <div class="field"><label for="nvCtx">Context</label>
+              <input id="nvCtx" type="number" min="2048" max="32768" step="1024" value="8192">
+              <div class="hint">Tokens. 8192 holds about 150 entities.</div></div>
+          </div>
+          <div class="row" id="nvHubFields" style="gap:10px;display:none">
+            <div class="field" style="flex:1"><label for="nvRepo">Repository</label>
+              <input id="nvRepo" type="text" placeholder="owner/name-GGUF"></div>
+            <div class="field" style="flex:1"><label for="nvFile">File</label>
+              <input id="nvFile" type="text" placeholder="de/model-Q4_K_M.gguf"></div>
+          </div>
+        </fieldset>
+
+        <fieldset class="card" style="padding:10px 14px;margin:10px 0">
+          <label class="choice"><input type="checkbox" id="nvStt" checked>
+            <span><strong>Speech-to-text</strong>
+              <span class="muted tiny" id="nvSttVram"></span></span></label>
+          <div class="row" style="gap:10px">
+            <div class="field"><label for="nvWhisper">Whisper model</label>
+              <select id="nvWhisper"><option value="auto">auto (large-v3-turbo on a card, small on a processor)</option></select></div>
+            <div class="field"><label for="nvSttLang">Language</label>
+              <input id="nvSttLang" type="text" value="auto" size="6">
+              <div class="hint">The integration sends the pipeline's language with each recording.</div></div>
+          </div>
+        </fieldset>
+
+        <fieldset class="card" style="padding:10px 14px;margin:10px 0">
+          <label class="choice"><input type="checkbox" id="nvTts" checked>
+            <span><strong>Text-to-speech</strong>
+              <span class="muted tiny" id="nvTtsVram"></span></span></label>
+          <div class="field"><label for="nvTtsModel">Model</label>
+            <select id="nvTtsModel"></select></div>
+        </fieldset>
+
+        <details style="margin:6px 0 10px">
+          <summary class="muted">Video memory and threads</summary>
+          <div class="row" style="gap:10px;flex-wrap:wrap;margin-top:8px">
+            <div class="field"><label for="nvLlmMem">Conversation budget (MiB)</label>
+              <input id="nvLlmMem" type="number" min="0" value="0">
+              <div class="hint">0: every layer on the card. Less: the rest runs on the processor.</div></div>
+            <div class="field"><label for="nvTtsMem">Speech budget (MiB)</label>
+              <input id="nvTtsMem" type="number" min="0" value="0"></div>
+            <div class="field"><label for="nvThreads">Processor threads</label>
+              <input id="nvThreads" type="number" min="0" max="128" value="0">
+              <div class="hint">0: llama.cpp decides.</div></div>
+          </div>
+          ${raw(admin ? `<div class="field"><label for="nvExtra">Extra llama-server arguments (conversation)</label>
+            <input id="nvExtra" type="text" placeholder="--cache-type-k q8_0"></div>` : "")}
+        </details>
+
+        <p class="tiny" id="nvTotal"></p>
+        <div class="row" style="justify-content:flex-end;gap:8px;margin-top:12px">
+          <button type="button" class="btn" data-modal-close>Cancel</button>
+          <button type="button" class="btn btn-primary" id="nvGo">Deploy</button>
+        </div>` });
+
+    let cat = null;
+    const sum = () => {
+      if (!cat) return;
+      const parts = [];
+      const src = $("#nvSource", dlg).value;
+      const llmVram = src === "ha-llm" ? cat.kinds["ha-llm"].vram_mib : null;
+      const whisper = $("#nvWhisper", dlg).value;
+      const r = runners.find((x) => x.id === $("#nvRunner", dlg).value);
+      const dev = nativeCaps(r)?.devices?.[0];
+      const wModel = whisper === "auto" ? (dev ? "large-v3-turbo" : "small") : whisper;
+      const sttVram = cat.whisper_vram[wModel] || null;
+      const ttsVram = cat.tts_models[$("#nvTtsModel", dlg).value]?.vram_mib || null;
+      const label = (v) => (v ? `· about ${fmtNum(v)} MiB` : "");
+      $("#nvLlmVram", dlg).textContent = label(llmVram);
+      $("#nvSttVram", dlg).textContent = label(sttVram);
+      $("#nvTtsVram", dlg).textContent = label(ttsVram);
+      if ($("#nvLlm", dlg).checked) parts.push(llmVram);
+      if ($("#nvStt", dlg).checked) parts.push(sttVram);
+      if ($("#nvTts", dlg).checked) parts.push(ttsVram);
+      const known = parts.filter(Boolean).reduce((a, b) => a + b, 0);
+      const total = $("#nvTotal", dlg);
+      if (!dev) {
+        total.textContent = "This machine reports no card llama.cpp can use: "
+          + "everything runs on the processor. A conversation command takes "
+          + "seconds with AVX2 and far longer without.";
+      } else if (known) {
+        const over = known > dev.free_mib;
+        total.innerHTML = esc(`About ${fmtNum(known)} MiB${parts.includes(null) ? " and more" : ""} `
+          + `of the ${fmtNum(dev.free_mib)} MiB free on ${dev.name}.`)
+          + (over ? ` <strong>That does not fit: what does not fit runs on the processor.</strong>` : "");
+      } else total.textContent = "";
+      $("#nvLangField", dlg).style.display = src === "ha-llm" ? "" : "none";
+      $("#nvHubFields", dlg).style.display = src === "gguf-hub" ? "" : "none";
+    };
+
+    api.nativeCatalogue().then((c) => {
+      cat = c;
+      const ui = (session.user?.locale || navigator.language || "de").slice(0, 2);
+      $("#nvLang", dlg).innerHTML = c.ha_languages.map((l) =>
+        `<option value="${l}" ${l === ui ? "selected" : ""}>${l}</option>`).join("");
+      $("#nvSource", dlg).innerHTML = [
+        `<option value="ha-llm">Home Assistant model from Hugging Face (follows new releases)</option>`,
+        ...c.exports.map((x) => html`<option value="run:${x.id}">Exported here: ${x.name}${
+          x.file ? ` (${x.file})` : ""}</option>`),
+        `<option value="gguf-hub">Another GGUF on Hugging Face…</option>`,
+      ].join("");
+      $("#nvWhisper", dlg).innerHTML = `<option value="auto">auto (large-v3-turbo on a card, small on a processor)</option>`
+        + c.whisper_models.map((m) => `<option value="${m}">${m}</option>`).join("");
+      $("#nvTtsModel", dlg).innerHTML = Object.entries(c.tts_models).map(([k, v]) =>
+        html`<option value="${k}">${v.label}</option>`).join("");
+      sum();
+    }).catch((e) => toast(e.message, "err"));
+    on(dlg, "change", "select, input", () => sum());
+
+    on(dlg, "click", "#nvGo", async (_e, btn) => {
+      const runnerId = $("#nvRunner", dlg).value;
+      if (!runnerId) return toast("Choose a machine.", "err");
+      const threads = Number($("#nvThreads", dlg).value) || 0;
+      const components = [];
+      if ($("#nvLlm", dlg).checked) {
+        const src = $("#nvSource", dlg).value;
+        const options = { ctx_size: Number($("#nvCtx", dlg).value) || 8192, threads,
+          gpu_memory: Number($("#nvLlmMem", dlg).value) || 0,
+          extra_args: $("#nvExtra", dlg)?.value || "" };
+        if (src === "ha-llm") {
+          components.push({ kind: "ha-llm", options: { ...options, language: $("#nvLang", dlg).value } });
+        } else if (src === "gguf-hub") {
+          components.push({ kind: "gguf-hub", options: { ...options,
+            repo: $("#nvRepo", dlg).value.trim(), file: $("#nvFile", dlg).value.trim() } });
+        } else {
+          components.push({ kind: "gguf-run", options: { ...options, job_id: src.slice(4) } });
+        }
+      }
+      if ($("#nvStt", dlg).checked) {
+        components.push({ kind: "whisper", options: { model: $("#nvWhisper", dlg).value,
+          language: $("#nvSttLang", dlg).value.trim() || "auto", threads } });
+      }
+      if ($("#nvTts", dlg).checked) {
+        components.push({ kind: "tts", options: { model: $("#nvTtsModel", dlg).value, threads,
+          gpu_memory: Number($("#nvTtsMem", dlg).value) || 0 } });
+      }
+      if (!components.length) return toast("Choose at least one.", "err");
+      btn.disabled = true;
+      try {
+        await api.deployNative({ runner_id: runnerId, components });
+        dlg.close();
+        tab = "deployments"; tabs.set(tab);
+        await load(); draw();
+        toast("Downloading the models and starting the servers. The addresses are on the Deployments tab.", "ok");
+      } catch (e) { toast(e.message, "err"); btn.disabled = false; }
+    });
+  }
+
   // ---- reserving ---------------------------------------------------------
   function roleDialog(runner) {
     if (!runner) return;
@@ -268,6 +478,7 @@ function ribbonFor({ tab, hours, admin, deployments }) {
   const ready = deployments.filter((d) => d.state === "ready").length;
   const body = group("Models", [
     rb("deployNew", "⊕", "Deploy a model", { cls: "primary" }),
+    rb("deployNative", "🏠", "Home Assistant voice"),
   ]) + group("Window", [
     rbSelect("opsWindow", {
       title: "How far back",
@@ -453,7 +664,8 @@ function deploymentsPanel(rows, admin) {
           when the card is needed for something else. Deploying one keeps it
           there: the first message is as fast as the tenth, and it is put back
           by itself after a restart.</p>
-        <p><button class="btn btn-primary" id="deployNew">Deploy a model</button></p>
+        <p><button class="btn btn-primary" id="deployNew">Deploy a model</button>
+           <button class="btn" id="deployNative">Serve the Home Assistant voice stack</button></p>
       </div>`;
   }
   return html`
@@ -464,7 +676,7 @@ function deploymentsPanel(rows, admin) {
           <th class="hide-sm">Serving</th><th></th>
         </tr></thead>
         <tbody>
-          ${raw(rows.map((d) => html`
+          ${raw(rows.map((d) => d.native ? nativeRow(d) : html`
             <tr>
               <td>${raw(d.job_gone
                 ? `<span class="muted">the run is gone</span>`
@@ -498,6 +710,58 @@ function deploymentsPanel(rows, admin) {
         training run still takes the whole card — reserve a machine for
         serving on the Machines tab if that matters.</p>
     </div>`;
+}
+
+// What a runner can serve natively, from its capabilities. Absent on images
+// older than native serving.
+function nativeCaps(r) {
+  const n = r?.capabilities?.native;
+  return n && (n.llama_server || n.whisper_server) ? n : null;
+}
+
+function nativeNote(r) {
+  const n = nativeCaps(r);
+  const dev = n?.devices?.[0];
+  return dev ? ` · ${dev.name}, ${fmtNum(dev.free_mib)} MiB free` : " · processor only";
+}
+
+const MODE_TEXT = { gpu: "on the card", fit: "partly on the card", cpu: "on the processor" };
+
+function nativeRow(d) {
+  const n = d.native;
+  const url = n.path ? `${location.origin}${n.path}` : "";
+  const srv = n.server;
+  const where = srv ? [MODE_TEXT[srv.mode] || srv.mode,
+    srv.vram_mib ? `${fmtNum(srv.vram_mib)} MiB` : ""].filter(Boolean).join(", ")
+    : (n.vram_estimate_mib ? `about ${fmtNum(n.vram_estimate_mib)} MiB` : "");
+  return html`
+    <tr>
+      <td><span class="badge">${n.role_label}</span> ${n.label}
+        <div class="muted tiny">${[n.version && n.version !== n.file ? n.version : "", n.file,
+          n.schema ? `schema ${n.schema}` : ""].filter(Boolean).join(" · ")}</div>
+        ${raw(n.update_note ? `<div class="muted tiny">Update check: ${esc(n.update_note)}</div>` : "")}
+        ${raw(n.studio_job ? `<div class="muted tiny"><a href="#/jobs/${esc(n.studio_job)}">the export run</a></div>` : "")}</td>
+      <td>${d.runner_name}
+        ${raw(d.runner_online ? "" : `<div class="muted tiny">offline</div>`)}
+        ${raw(where ? `<div class="muted tiny">${esc(where)}</div>` : "")}</td>
+      <td>
+        <span class="badge ${STATE_BADGE[d.state] || ""}">${
+          d.state === "ready" && !d.resident ? "putting it back" : d.state}</span>
+        ${raw(d.detail ? `<div class="muted tiny">${esc(d.detail)}</div>` : "")}</td>
+      <td class="hide-sm">${raw(url
+        ? `<code class="tiny" style="word-break:break-all">${esc(url)}</code> ${copyButton(url)}`
+        : `<span class="muted tiny">address visible to whoever deployed it</span>`)}</td>
+      <td><div class="row" style="gap:4px">
+        ${raw(d.state === "failed"
+          ? `<button class="btn-sm" data-retry-dep="${esc(d.id)}">Try again</button>` : "")}
+        ${raw(d.may_manage && n.kind === "ha-llm"
+          ? `<button class="btn-sm" data-native-update="${esc(d.id)}" title="Look for a newer released model now">↻</button>` : "")}
+        ${raw(d.may_manage
+          ? `<button class="btn-sm" data-native-token="${esc(d.id)}" title="A new address; the old one stops working">🔑</button>` : "")}
+        <button class="btn-sm btn-danger" data-undeploy="${esc(d.id)}"
+                title="Stop the server">✕</button>
+      </div></td>
+    </tr>`;
 }
 
 // ---------------------------------------------------------------- machines

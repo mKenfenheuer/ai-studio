@@ -471,6 +471,14 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
 # each one is attempted and its "duplicate column" complaint ignored.
 _ADDED_COLUMNS = [
     ("jobs", "owner_id", "TEXT"),
+    # A *native* deployment: a llama-server or whisper-server process held on
+    # a machine and reached over HTTP exactly as the program itself answers
+    # (see controller/native.py). `native` is what to run, as JSON; `token`
+    # is the secret in the address clients are given, because the Home
+    # Assistant integration this exists for sends no credentials of its own.
+    # Both NULL for a deployment of a run, which is every one made before.
+    ("deployments", "native", "TEXT"),
+    ("deployments", "token", "TEXT"),
     # How much of its card a machine may give this studio, as percentages of
     # memory and of time. NULL means the studio has no opinion and whatever
     # the machine's own configuration says holds -- which is not the same as
@@ -869,6 +877,66 @@ def delete_deployment(deployment_id: str) -> bool:
 
 def deployments_of_job(job_id: str) -> list[dict]:
     return q("SELECT * FROM deployments WHERE job_id=?", (job_id,))
+
+
+def native_config(row: dict | None) -> dict | None:
+    """A deployment's native configuration, or None for a deployment of a run."""
+    raw = (row or {}).get("native")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def create_native_deployment(key: str, runner_id: str, native: dict,
+                             owner_id: str | None = None) -> dict:
+    """Hold a native server on a machine. Asking again replaces what it runs.
+
+    `key` stands where a run id stands for any other deployment -- one per
+    machine -- and names what is served ("native:llm:ha-llm-de"), so asking
+    for the German model twice on one machine is one deployment and asking
+    for German and English is two. The address token is kept on a repeat:
+    the house that was pointed at it carries on working.
+    """
+    row = q1("SELECT * FROM deployments WHERE job_id=? AND runner_id=?",
+             (key, runner_id))
+    blob = json.dumps(native)
+    if row:
+        ex("UPDATE deployments SET state='pending', detail=NULL, native=?,"
+           " token=COALESCE(token, ?), updated_at=? WHERE id=?",
+           (blob, uuid.uuid4().hex, now(), row["id"]))
+        return get_deployment(row["id"])
+    did = new_id("dep")
+    ex("INSERT INTO deployments (id,job_id,runner_id,state,owner_id,"
+       "created_at,updated_at,native,token) VALUES (?,?,?,'pending',?,?,?,?,?)",
+       (did, key, runner_id, owner_id, now(), now(), blob, uuid.uuid4().hex))
+    return get_deployment(did)
+
+
+def set_deployment_native(deployment_id: str, native: dict) -> None:
+    ex("UPDATE deployments SET native=?, updated_at=? WHERE id=?",
+       (json.dumps(native), now(), deployment_id))
+
+
+def deployment_by_token(token: str) -> dict | None:
+    """The native deployment an address belongs to.
+
+    Only a well-formed token is looked up at all, so the address cannot be
+    used to probe the table with anything but 32 hex digits.
+    """
+    if not re.fullmatch(r"[0-9a-f]{32}", token or ""):
+        return None
+    return q1("SELECT * FROM deployments WHERE token=? AND native IS NOT NULL",
+              (token,))
+
+
+def rotate_deployment_token(deployment_id: str) -> str:
+    token = uuid.uuid4().hex
+    ex("UPDATE deployments SET token=?, updated_at=? WHERE id=?",
+       (token, now(), deployment_id))
+    return token
 
 
 # ------------------------------------------------------------------- jobs

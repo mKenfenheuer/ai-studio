@@ -33,7 +33,7 @@ import time
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
-from .. import db, serving as spec_for
+from .. import db, native, serving as spec_for
 from .security import current_user, require_admin, require_view
 
 router = APIRouter(prefix="/api/ops")
@@ -71,8 +71,43 @@ def _job_or_400(job_id: str) -> dict:
     return job
 
 
+def _may_manage(row: dict, user: dict) -> bool:
+    return not row.get("owner_id") or row["owner_id"] == user["id"] \
+        or user.get("role") == "admin"
+
+
+def _describe_native(row: dict, runners: dict, user: dict) -> dict:
+    """A native deployment: a server, not a run, and an address of its own."""
+    runner = runners.get(row["runner_id"])
+    info = native.describe(row)
+    live = (FLEET.pinned.get(row["runner_id"]) or []) if FLEET else []
+    server = next((s for s in ((FLEET.native_detail.get(row["runner_id"]) or [])
+                               if FLEET else []) if s.get("key") == row["job_id"]), None)
+    # The address is a credential. Shown to whoever deployed it and to
+    # administrators; everybody else sees that it exists.
+    if not _may_manage(row, user):
+        info["path"] = ""
+    info["server"] = server
+    return {
+        "id": row["id"], "native": info,
+        "job_id": "", "job_name": info["label"], "job_gone": False,
+        "runner_id": row["runner_id"],
+        "runner_name": (runner or {}).get("name") or "a machine that is gone",
+        "runner_online": bool(runner) and bool(
+            FLEET and row["runner_id"] in FLEET.connections),
+        "state": row["state"], "detail": row.get("detail") or "",
+        "resident": row["job_id"] in live,
+        "created_at": row["created_at"], "updated_at": row["updated_at"],
+        "ready_at": row.get("ready_at"), "load_s": row.get("load_s"),
+        "aliases": [], "owner_id": row.get("owner_id"),
+        "may_manage": _may_manage(row, user),
+    }
+
+
 def _describe(row: dict, runners: dict, user: dict) -> dict:
     """One deployment, with enough around it to be read without a second call."""
+    if row.get("native"):
+        return _describe_native(row, runners, user)
     job = db.get_job(row["job_id"])
     runner = runners.get(row["runner_id"])
     visible = bool(job) and bool(
@@ -168,12 +203,20 @@ async def remove_deployment(request: Request, deployment_id: str) -> dict:
     """Stop holding a model, and let go of the memory now rather than later."""
     user = current_user(request)
     row = _deployment_or_404(deployment_id)
-    if row.get("owner_id") and row["owner_id"] != user["id"] \
-            and user.get("role") != "admin":
+    if not _may_manage(row, user):
         raise HTTPException(
             403, "Somebody else deployed this. Ask them to take it down, or "
                  "ask an administrator.")
     db.delete_deployment(row["id"])
+    if row.get("native"):
+        # The server is stopped and its memory comes back. Its files stay on
+        # the machine's disk, so deploying it again starts in seconds.
+        if FLEET:
+            await FLEET.send_to_runner(row["runner_id"],
+                                       {"type": "native_stop", "key": row["job_id"]})
+            await FLEET.broadcast_ui({"type": "deployments_changed",
+                                      "deployment_id": row["id"]})
+        return {"ok": True}
     # Unpinned *and* unloaded. Leaving it resident would be defensible -- it
     # is a warm cache once it is no longer a deployment -- but somebody taking
     # a deployment down is usually doing it to get the memory back, and a
@@ -203,6 +246,123 @@ async def retry_deployment(request: Request, deployment_id: str) -> dict:
         await FLEET.broadcast_ui({"type": "deployments_changed",
                                   "deployment_id": row["id"]})
     return {"ok": True}
+
+
+# ---------------------------------------------------- native deployments
+#
+# llama-server and whisper-server, held on a machine and reached at an address
+# of their own (controller/native.py, api/native.py). The Home Assistant voice
+# stack is three of them; a GGUF exported by a run here is one more.
+
+@router.get("/native/catalogue")
+async def native_catalogue(request: Request) -> dict:
+    """What can be deployed natively, and the GGUF exports this person sees."""
+    user = current_user(request)
+    exports = []
+    for job in db.list_jobs(limit=500):
+        if job["kind"] != "export_gguf" or job["status"] != "succeeded":
+            continue
+        if not db.access_level("job", job["id"], job.get("owner_id"), user):
+            continue
+        summary = job.get("summary") or {}
+        if (job.get("config") or {}).get("what") == "adapter" \
+                or summary.get("what") == "adapter":
+            continue
+        exports.append({"id": job["id"], "name": job["name"],
+                        "file": summary.get("filename") or "",
+                        "bytes": summary.get("bytes"),
+                        "project_id": job.get("project_id"),
+                        "finished_at": job.get("finished_at")})
+    return {**native.catalogue(), "exports": exports}
+
+
+@router.post("/native")
+async def create_native(request: Request, payload: dict = Body(...)) -> list[dict]:
+    """Deploy one or more native servers to a machine.
+
+    `components` is a list of `{kind, options}` -- the voice stack is three of
+    them sent together. Every one is checked and its files looked up on
+    Hugging Face before any is created, so a stack with one impossible part
+    is refused whole rather than deployed two-thirds.
+    """
+    user = current_user(request)
+    if user.get("role") == "chat":
+        raise HTTPException(403, "This account can talk to the models and "
+                                 "nothing else.")
+    runner_id = (payload.get("runner_id") or "").strip()
+    runner = db.get_runner(runner_id)
+    if not runner:
+        raise HTTPException(404, "No such machine.")
+    if db.runner_role(runner) == "training":
+        raise HTTPException(
+            400, "That machine is reserved for training. Set it to serving, "
+                 "or to both, before deploying to it.")
+    caps = runner.get("capabilities") or {}
+    components = payload.get("components") or []
+    if not isinstance(components, list) or not components:
+        raise HTTPException(400, "Choose at least one thing to deploy.")
+    admin = user.get("role") == "admin"
+    planned = []
+    for comp in components:
+        kind = str((comp or {}).get("kind") or "")
+        try:
+            opts = native.options_for(kind, (comp or {}).get("options"), caps, admin)
+            if reason := native.requirement(kind, caps):
+                raise native.Invalid(reason)
+            if kind == "gguf-run":
+                job = db.get_job(opts["job_id"])
+                if job:
+                    require_view(request, "job", job)
+            resolved = await native.resolve(kind, opts)
+        except native.Invalid as e:
+            raise HTTPException(400, "%s: %s" % (
+                native.KINDS.get(kind, {}).get("label", kind or "?"), e)) from e
+        planned.append((native.key_for(kind, opts), native.build(kind, opts, resolved)))
+    keys = [k for k, _ in planned]
+    if len(set(keys)) != len(keys):
+        raise HTTPException(400, "The same server is asked for twice.")
+    rows = []
+    for key, cfg in planned:
+        rows.append(db.create_native_deployment(key, runner_id, cfg,
+                                                owner_id=user["id"]))
+    if FLEET:
+        FLEET.wake()
+        for row in rows:
+            await FLEET.broadcast_ui({"type": "deployments_changed",
+                                      "deployment_id": row["id"]})
+    return [_describe(row, {runner_id: runner}, user) for row in rows]
+
+
+@router.post("/deployments/{deployment_id}/token")
+async def rotate_token(request: Request, deployment_id: str) -> dict:
+    """A new address. Every client holding the old one stops working."""
+    user = current_user(request)
+    row = _deployment_or_404(deployment_id)
+    if not row.get("native"):
+        raise HTTPException(400, "Only a native deployment has an address of its own.")
+    if not _may_manage(row, user):
+        raise HTTPException(403, "Somebody else deployed this.")
+    token = db.rotate_deployment_token(row["id"])
+    return {"path": "/native/%s" % token}
+
+
+@router.post("/deployments/{deployment_id}/check-update")
+async def check_native_update(request: Request, deployment_id: str) -> dict:
+    """Look for a newer released model now rather than at the next interval."""
+    user = current_user(request)
+    row = _deployment_or_404(deployment_id)
+    cfg = db.native_config(row)
+    if not cfg or cfg.get("kind") != "ha-llm":
+        raise HTTPException(400, "Only the released Home Assistant model is "
+                                 "followed for updates.")
+    if not _may_manage(row, user):
+        raise HTTPException(403, "Somebody else deployed this.")
+    changed = await native.check_update(row)
+    row = db.get_deployment(row["id"])
+    if changed and FLEET and row["runner_id"] in FLEET.connections:
+        await FLEET.send_deployment(row)
+    runners = {r["id"]: r for r in db.list_runners()}
+    return {"updated": changed, "deployment": _describe(row, runners, user)}
 
 
 # ------------------------------------------------------------ reservations

@@ -86,6 +86,9 @@ jobs:
       - name: Serving on a processor through llama.cpp
         run: python scripts/check-llamacpp.py
 
+      - name: The Home Assistant voice stack, served natively
+        run: python scripts/check-native.py
+
       - name: Stored files are shared, counted and released
         run: python scripts/check-assets.py
 

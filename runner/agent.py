@@ -13,6 +13,7 @@ import json
 import os
 import queue
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -25,7 +26,7 @@ from typing import Any
 import httpx
 import websockets
 
-from . import artifacts, capabilities, checkpoints, inference, shared
+from . import artifacts, capabilities, checkpoints, inference, native, shared
 from . import limits as gpu_limits
 from .jobs import (evaluate, export_gguf, generate_data, lora_llm, scratch_llm, upload, vision_cls)
 
@@ -220,6 +221,59 @@ class Runner:
         # alternative is downloading one every time somebody adjusts a
         # context length on the review step.
         self._tokenizers: dict = {}
+        # llama-server and whisper-server processes, served as they are (see
+        # runner/native.py). Separate from `host` on purpose: they answer
+        # requests side by side, each in its own process, rather than one
+        # message at a time through this one.
+        self.native = native.NativeHost(self.outbox.put, self.controller_url,
+                                        self.token)
+
+    # Runs that never touch the card. Stopping somebody's voice assistant to
+    # upload a model or to have a hosted model write a dataset would be a
+    # price paid for nothing.
+    _NO_CARD_KINDS = ("upload", "generate_dataset", "export_gguf")
+
+    def _needs_card(self, job: Any) -> bool:
+        kind = job.get("kind") if isinstance(job, dict) else getattr(job, "kind", None)
+        return kind not in self._NO_CARD_KINDS
+
+    def _probe(self) -> dict:
+        """The capability report, measured in a process of its own.
+
+        The probe benchmarks the card with torch, and a process that has
+        touched the card through torch keeps a CUDA context on it until it
+        exits -- a few hundred MiB that this agent would then hold for good,
+        doing nothing. On a 24 GB card nobody notices. On a 6 GB card holding
+        a language model, a speech model and a recogniser (runner/native.py)
+        it is the difference between all three fitting and one of them
+        falling back to the processor. A job that needs the card still opens
+        its own context when it starts; an idle runner holds none.
+
+        Falls back to probing here when the subprocess cannot report, so a
+        machine is never left without capabilities.
+        """
+        caps = None
+        if os.environ.get("AI_STUDIO_PROBE_IN_PROCESS", "").strip() not in ("1", "true"):
+            out = Path(tempfile.mkstemp(prefix="ai-studio-probe-", suffix=".json")[1])
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-m", "runner", "--probe-only",
+                     "--probe-out", str(out)],
+                    timeout=1800, cwd=str(Path(__file__).resolve().parent.parent))
+                if proc.returncode == 0 and out.stat().st_size:
+                    caps = json.loads(out.read_text(encoding="utf-8"))
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                print("[runner] the probe in its own process failed (%s); "
+                      "probing here instead" % type(e).__name__)
+            finally:
+                out.unlink(missing_ok=True)
+        if not caps:
+            caps = capabilities.probe()
+        try:
+            caps["native"] = native.available()
+        except Exception as e:  # noqa: BLE001 - never lose the capabilities
+            caps["native"] = {"error": str(e)[:200]}
+        return caps
 
     def _stable_id(self) -> str:
         """Reuse the same identity across restarts so the controller shows one
@@ -247,7 +301,7 @@ class Runner:
             print("[runner] forgot %d checkpoint(s) nobody came back for: %s"
                   % (len(dropped), ", ".join(dropped)))
         print("[runner] probing hardware, this takes a moment...")
-        self.caps = await asyncio.get_event_loop().run_in_executor(None, capabilities.probe)
+        self.caps = await asyncio.get_event_loop().run_in_executor(None, self._probe)
         print("[runner] %s | %s | %s" % (
             self.caps.get("device_name"), self.caps.get("backend"),
             self.caps.get("arch") or "-"))
@@ -362,7 +416,7 @@ class Runner:
                     print("[runner] this machine may use %s" % note)
             elif kind == "reprobe":
                 self.caps = await asyncio.get_event_loop().run_in_executor(
-                    None, capabilities.probe)
+                    None, self._probe)
                 self.outbox.put({"type": "capabilities", "capabilities": self.caps})
             elif kind == "tokenize":
                 # How many tokens these rows actually are, with the tokenizer
@@ -390,6 +444,30 @@ class Runner:
                                  name="preload-%s" % msg.get("deployment_id")).start()
             elif kind == "generate":
                 self._start_generation(msg)
+            elif kind == "native_start":
+                # A server to hold, as the Home Assistant apps hold theirs.
+                # Off the socket thread: it downloads gigabytes, then loads.
+                if self.current is not None and self._needs_card(self.current):
+                    spec = msg.get("spec") or {}
+                    self.outbox.put({
+                        "type": "deployment_state",
+                        "deployment_id": msg.get("deployment_id"),
+                        "job_id": spec.get("key"), "state": "pending",
+                        "detail": "This machine is training. The server "
+                                  "starts when the run is over."})
+                else:
+                    msg.setdefault("spec", {}).setdefault(
+                        "hf_token", os.environ.get("HF_TOKEN") or None)
+                    threading.Thread(target=self.native.start, args=(msg,),
+                                     daemon=True, name="native-start").start()
+            elif kind == "native_stop":
+                threading.Thread(target=self.native.stop,
+                                 args=(msg.get("key") or "",), daemon=True,
+                                 name="native-stop").start()
+            elif kind == "native_http":
+                self.native.http(msg)
+            elif kind == "native_http_cancel":
+                self.native.cancel(msg.get("request_id") or "")
             elif kind == "generate_cancel":
                 if self.host:
                     self.host.cancel()
@@ -507,12 +585,18 @@ class Runner:
                 "type": "heartbeat",
                 "busy": self.current is not None,
                 "job_id": self.current.job_id if self.current else None,
-                "loaded": self.host.loaded_ids() if self.host else [],
+                "loaded": (self.host.loaded_ids() if self.host else [])
+                          + self.native.keys(),
                 # Which of those are here because somebody deployed them, as
                 # opposed to being left over from a conversation. The
                 # controller reconciles against this: anything it believes is
-                # deployed and this list does not mention is put back.
-                "pinned": self.host.pinned_ids() if self.host else [],
+                # deployed and this list does not mention is put back. A
+                # native server is only ever here because it was deployed.
+                "pinned": (self.host.pinned_ids() if self.host else [])
+                          + self.native.keys(),
+                # How each native server is running: on the card or not, and
+                # what it costs there.
+                "native": self.native.describe(),
                 "cached": artifacts.cached_ids(),
                 "disk": artifacts.usage(),
                 "checkpoints": checkpoints.list_ids(),
@@ -563,6 +647,13 @@ class Runner:
             # was sized against an empty card. The controller notices the
             # deployment is gone and puts it back when the run is over.
             self.host.unload_all(force=True)
+        if self._needs_card(job):
+            # The native servers too, for the same reason, and back the same
+            # way: the controller sees them gone from the heartbeat and starts
+            # them again when the run is over. A machine reserved for serving
+            # is never sent a run, which is how a voice assistant stays up.
+            self.native.stop_all("Stopped while this machine trains; it "
+                                 "starts again when the run is over.")
         workdir = tempfile.mkdtemp(prefix="aistudio_%s_" % job["id"])
         # Trailing `or None` is required, not decorative: docker-compose renders
         # an unset HF_TOKEN as an empty string, and passing "" to huggingface_hub
@@ -571,6 +662,7 @@ class Runner:
         token = (job.get("hf_token") or os.environ.get("HF_TOKEN") or "").strip() or None
         ctx = JobContext(job["id"], self.outbox, workdir, self.caps, token,
                          self.controller_url, self.token, self.limits)
+        ctx.kind = job.get("kind")
         self.current = ctx
         threading.Thread(target=self._run_job, args=(job, ctx, workdir),
                          daemon=True, name="job-%s" % job["id"]).start()

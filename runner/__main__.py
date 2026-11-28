@@ -51,11 +51,20 @@ def main() -> None:
                    help="Display name for this machine (defaults to hostname).")
     p.add_argument("--probe-only", action="store_true",
                    help="Print detected hardware capabilities and exit.")
+    p.add_argument("--probe-out", default=None,
+                   help="With --probe-only: write the report to this file "
+                        "instead of printing it (the agent reads it from "
+                        "there, so nothing else on stdout can corrupt it).")
     args = p.parse_args()
 
     if args.probe_only:
         from . import capabilities
-        print(json.dumps(capabilities.probe(), indent=2))
+        report = capabilities.probe()
+        if args.probe_out:
+            with open(args.probe_out, "w", encoding="utf-8") as f:
+                json.dump(report, f)
+        else:
+            print(json.dumps(report, indent=2))
         return
 
     if not args.controller or not args.token:

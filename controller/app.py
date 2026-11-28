@@ -26,6 +26,7 @@ from .api import mcp as mcp_api, oauth
 from .api import (accounts, cloud as cloud_api, conversations, data, evals, library, media, ops, projects,
                   providers, security,
                   serving as serving_api, sharing, sso)
+from .api import native as native_api
 from .scheduler import Fleet
 
 fleet = Fleet()
@@ -145,6 +146,9 @@ app.include_router(ops.router)
 app.include_router(serving_api.router)
 app.include_router(cloud_api.router)
 app.include_router(serving_api.registry)
+# The address a native deployment answers at. Its own authentication (the
+# token in the path), so it is outside /api and /v1 on purpose.
+app.include_router(native_api.router)
 app.include_router(sharing.router)
 app.include_router(sso.router)
 # Sign-in for other programs (IndieAuth) and the MCP server they then use.
@@ -156,6 +160,7 @@ app.include_router(mcp_api.router)
 # in this module and an import back into it would be a cycle.
 evals.FLEET = fleet
 serving_api.FLEET = fleet
+native_api.FLEET = fleet
 ops.FLEET = fleet
 cloud_api.FLEET = fleet
 
@@ -426,6 +431,7 @@ async def get_runners() -> list[dict]:
         # not loaded is one the machine has not managed to put back yet.
         r["loaded"] = fleet.loaded.get(r["id"]) or []
         r["pinned"] = fleet.pinned.get(r["id"]) or []
+        r["native"] = fleet.native_detail.get(r["id"]) or []
         # Whether this machine is running the same build as the controller.
         # An image left behind reports a capability set from the month it was
         # built -- no `kinds`, no `modalities`, none of the libraries -- and

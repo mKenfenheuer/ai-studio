@@ -141,6 +141,13 @@ class Fleet:
         # became twenty-four restarts that way.
         self.preload_attempts: dict[str, int] = {}
         self.gave_up_waiting: set[str] = set()
+        # HTTP requests relayed to a native server (controller/native.py):
+        # request id -> (the queue the route reads, the machine answering).
+        self.native_waiters: dict[str, tuple[asyncio.Queue, str]] = {}
+        # runner_id -> how each native server there is running, from the
+        # heartbeat: on the card or not, and how much of it it holds.
+        self.native_detail: dict[str, list] = {}
+        self._native_checked = 0.0
         self._wake = asyncio.Event()
 
     # ------------------------------------------------------------ plumbing
@@ -171,6 +178,14 @@ class Fleet:
         # they are the intent, not the state -- and are put back on the card
         # by the reconciler when the machine reconnects.
         self.pinned.pop(runner_id, None)
+        self.native_detail.pop(runner_id, None)
+        # A request relayed to a server on that machine will get no more of
+        # its reply. Said now, so the caller is answered rather than left to
+        # its own timeout.
+        for rid, (queue, rid_runner) in list(self.native_waiters.items()):
+            if rid_runner == runner_id:
+                queue.put_nowait({"type": "native_http_error", "status": 503,
+                                  "error": "That machine disconnected."})
 
     def wake(self) -> None:
         self._wake.set()
@@ -588,6 +603,7 @@ class Fleet:
             try:
                 await self.reconcile_orphans()
                 await self.reconcile_deployments()
+                await self.check_native_updates()
                 await self.reconcile_serving()
                 await self._dispatch_once()
             except asyncio.CancelledError:
@@ -685,9 +701,60 @@ class Fleet:
             self.preload_attempts[row["id"]] =                 self.preload_attempts.get(row["id"], 0) + 1
             await self.send_deployment(row)
 
+    # How often to look for native deployments that are due an update check.
+    # Each one has its own interval (hours, as in the app); this is only how
+    # often somebody asks whether any interval has passed.
+    NATIVE_UPDATE_TICK_S = 600.0
+
+    async def check_native_updates(self, force: bool = False) -> int:
+        """Follow the released Home Assistant model, as the app does.
+
+        A deployment with `auto_update` is checked against the repository's
+        models.json every `update_interval` hours. A new file is sent to the
+        machine, which downloads it while the old server keeps answering and
+        then switches. Returns how many were updated.
+        """
+        from . import native                    # local: avoids an import cycle
+        if not force and time.time() - self._native_checked < self.NATIVE_UPDATE_TICK_S:
+            return 0
+        self._native_checked = time.time()
+        updated = 0
+        for row in db.list_deployments():
+            cfg = db.native_config(row)
+            if not cfg or not native.due_for_update(cfg) or row["state"] == "failed":
+                continue
+            if await native.check_update(row):
+                updated += 1
+                print("[scheduler] a newer model for %s: %s"
+                      % (row["job_id"], (db.native_config(db.get_deployment(row["id"]))
+                                         or {}).get("resolved", {}).get("version")))
+                if row["runner_id"] in self.connections and not self.busy.get(row["runner_id"]):
+                    await self.send_deployment(db.get_deployment(row["id"]))
+                await self.broadcast_ui({"type": "deployments_changed",
+                                         "deployment_id": row["id"]})
+        return updated
+
     async def send_deployment(self, row: dict) -> bool:
         """Ask a machine to hold this model. Returns whether it was asked."""
         from . import config, serving          # local: avoids an import cycle
+        if row.get("native"):
+            from . import native
+            spec = native.spec_for(row)
+            if not spec:
+                db.set_deployment_state(row["id"], "failed",
+                                        "This deployment's configuration is "
+                                        "unreadable. Deploy it again.")
+                return False
+            sent = await self.send_to_runner(row["runner_id"], {
+                "type": "native_start", "deployment_id": row["id"], "spec": spec})
+            if not sent:
+                return False
+            self.deploying[row["id"]] = time.time()
+            db.set_deployment_state(row["id"], "loading",
+                                    "Asked the machine to start the server.")
+            await self.broadcast_ui({"type": "deployments_changed",
+                                     "deployment_id": row["id"]})
+            return True
         job = db.get_job(row["job_id"])
         if not job:
             db.set_deployment_state(row["id"], "failed",
@@ -1114,6 +1181,15 @@ class Fleet:
                 await self.finish_generation(runner_id, rid)
             return
 
+        if kind in ("native_http_head", "native_http_chunk", "native_http_end",
+                    "native_http_error"):
+            # A relayed reply, on its way to the route that is waiting for it.
+            # Never stored and never broadcast: it is somebody's house talking
+            # to its own model.
+            if waiter := self.native_waiters.get(msg.get("request_id")):
+                waiter[0].put_nowait(msg)
+            return
+
         if kind == "deployment_state":
             # What the machine says happened to a model it was asked to hold.
             # Recorded rather than relayed: a deployment is watched from a page
@@ -1154,6 +1230,8 @@ class Fleet:
                 self.loaded[runner_id] = list(resident)
             if (held := msg.get("pinned")) is not None:
                 self.pinned[runner_id] = list(held)
+            if (servers := msg.get("native")) is not None:
+                self.native_detail[runner_id] = list(servers)
             if (on_disk := msg.get("cached")) is not None:
                 # `<id>-adapter` is one artifact of a run rather than a run, and
                 # what the chat router asks is "does this machine have that
